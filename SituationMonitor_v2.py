@@ -482,6 +482,7 @@ class WeatherFeed:
         self.next_fetch = 0
         self.forecast_url = None
         self.station_url = None
+        self.station_urls = []
 
     @staticmethod
     def get_json(url):
@@ -504,14 +505,35 @@ class WeatherFeed:
 
     def fetch(self):
         try:
-            if not self.forecast_url or not self.station_url:
+            if not self.forecast_url or not self.station_urls:
                 point = self.get_json(
                     f"https://api.weather.gov/points/{HOME_LAT:.4f},{HOME_LON:.4f}"
                 )["properties"]
                 self.forecast_url = point["forecastHourly"]
                 stations = self.get_json(point["observationStations"])
-                self.station_url = stations["features"][0]["id"]
-            obs = self.get_json(self.station_url + "/observations/latest")["properties"]
+                self.station_urls = [feature["id"] for feature in stations["features"]
+                                     if feature.get("id")]
+            # NWS can leave a retired station in the first position of the
+            # nearby-stations list.  Try the last working station first, then
+            # fall through the remaining candidates instead of allowing one
+            # HTTP 404 to disable all weather updates.
+            candidates = ([self.station_url] if self.station_url else []) + [
+                url for url in self.station_urls if url != self.station_url
+            ]
+            obs = None
+            for station_url in candidates:
+                try:
+                    obs = self.get_json(
+                        station_url + "/observations/latest"
+                    )["properties"]
+                    self.station_url = station_url
+                    break
+                except (OSError, ValueError, KeyError, IndexError,
+                        json.JSONDecodeError):
+                    continue
+            if obs is None:
+                self.station_url = None
+                raise OSError("No nearby NWS observation station is responding")
             periods = self.get_json(self.forecast_url)["properties"]["periods"][:5]
             temp_c = self.value(obs, "temperature")
             dewpoint_c = self.value(obs, "dewpoint")
@@ -552,6 +574,12 @@ class WeatherFeed:
             else:
                 wind_mph = round(wind_value)
             optional = self.fetch_optional_weather()
+            # The desktop can start before networking is fully ready after a
+            # power loss.  Do not replace a usable forecast with an empty
+            # optional-feed result, and retry quickly until the five-day model
+            # has recovered instead of waiting the normal ten minutes.
+            if not optional["daily"] and self.data.get("daily"):
+                optional["daily"] = self.data["daily"]
             self.data = {
                 "temp": None if temp_c is None else round(temp_c * 9 / 5 + 32),
                 "conditions": (obs.get("textDescription") or "NOT REPORTED").upper(),
@@ -565,8 +593,18 @@ class WeatherFeed:
             }
             self.updated = time.time()
             self.status = "LIVE NWS + MODEL FALLBACK" if used_model_fallback else "LIVE NWS WEATHER"
+            self.next_fetch = time.time() + (600 if optional["daily"] else 60)
         except (OSError, ValueError, KeyError, IndexError, json.JSONDecodeError):
-            self.status = "NWS OFFLINE - USING LAST DATA" if self.data else "WAITING FOR NWS"
+            # The five-day page uses Open-Meteo and should remain useful even
+            # if every nearby NWS observation station is temporarily down.
+            optional = self.fetch_optional_weather()
+            if optional["daily"]:
+                self.data = {**self.data, **optional}
+                self.updated = time.time()
+                self.status = "NWS OBS OFFLINE - MODEL FORECAST"
+            else:
+                self.status = ("NWS OFFLINE - USING LAST DATA"
+                               if self.data else "WAITING FOR NWS")
             self.next_fetch = time.time() + 60
         finally:
             self.fetching = False
